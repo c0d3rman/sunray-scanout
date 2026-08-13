@@ -1,9 +1,9 @@
 PREFIX ?= /usr/local
-BINARY = sunray-xdr
+BINARY = sunray-scanout
 BUILD_DIR = .build
-APP_NAME = Sunray XDR
+APP_NAME = Sunray Scanout
 APP_BUNDLE = $(BUILD_DIR)/$(APP_NAME).app
-APP_EXECUTABLE = SunrayXDR
+APP_EXECUTABLE = SunrayScanout
 VERSION ?= $(shell /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Packaging/Info.plist)
 SIGN_IDENTITY ?= -
 SIGN_OPTIONS =
@@ -48,13 +48,13 @@ uninstall: remove-agent
 launch-agent: install
 	@mkdir -p ~/Library/LaunchAgents
 	@sed "s|__BINARY__|$(PREFIX)/bin/$(BINARY)|g" \
-		com.sunray-xdr.agent.plist > ~/Library/LaunchAgents/com.sunray-xdr.agent.plist
-	launchctl load ~/Library/LaunchAgents/com.sunray-xdr.agent.plist
+		com.sunray-scanout.agent.plist > ~/Library/LaunchAgents/com.sunray-scanout.agent.plist
+	launchctl load ~/Library/LaunchAgents/com.sunray-scanout.agent.plist
 	@echo "sunray-xdr will now start on login"
 
 remove-agent:
-	-launchctl unload ~/Library/LaunchAgents/com.sunray-xdr.agent.plist 2>/dev/null
-	rm -f ~/Library/LaunchAgents/com.sunray-xdr.agent.plist
+	-launchctl unload ~/Library/LaunchAgents/com.sunray-scanout.agent.plist 2>/dev/null
+	rm -f ~/Library/LaunchAgents/com.sunray-scanout.agent.plist
 
 clean:
 	rm -rf $(BUILD_DIR)

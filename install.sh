@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-APP_NAME="Sunray XDR"
+APP_NAME="Sunray Scanout"
 APP_PATH="/Applications/${APP_NAME}.app"
 
 cd "$(dirname "$0")"

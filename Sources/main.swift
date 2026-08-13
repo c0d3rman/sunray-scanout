@@ -5,6 +5,7 @@ import SwiftUI
 
 private enum DefaultsKey {
     static let boostLevel = "boostLevel"
+    static let enabled = "enabled"
 }
 
 private func formattedBoost(_ value: Double) -> String {
@@ -129,7 +130,8 @@ private func matchingProcessIDs(named processName: String) -> [pid_t] {
 if CommandLine.arguments.contains("--kill") || CommandLine.arguments.contains("-k") {
     let currentPID = ProcessInfo.processInfo.processIdentifier
     let targets = Set(
-        matchingProcessIDs(named: "sunray-xdr")
+        matchingProcessIDs(named: "SunrayScanout")   // the .app bundle executable
+        + matchingProcessIDs(named: "sunray-scanout") // the bare installed binary
         + matchingProcessIDs(named: "SunrayXDR")
         + matchingProcessIDs(named: "xdr-boost")
         + matchingProcessIDs(named: "XDRBoost")
@@ -137,7 +139,24 @@ if CommandLine.arguments.contains("--kill") || CommandLine.arguments.contains("-
     for pid in targets where pid != currentPID {
         kill(pid, SIGTERM)
     }
-    fputs("All Sunray XDR instances killed\n", stderr)
+    fputs("All Sunray Scanout instances killed\n", stderr)
+    exit(0)
+}
+
+// MARK: - Single instance
+//
+// Runs before anything touches the display. A second copy that got as far as
+// activating would also restore the transfer table on its way out, switching
+// the boost off underneath the instance that is actually in charge.
+
+// An advisory file lock rather than a PID comparison: PIDs wrap around, and two
+// copies launched in the same instant would both see the other as older and both
+// exit. The kernel releases this on exit however the process dies.
+
+let instanceLockPath = "/tmp/sunray-scanout-\(getuid()).lock"
+let instanceLockFD = open(instanceLockPath, O_CREAT | O_RDWR, 0o644)
+if instanceLockFD < 0 || flock(instanceLockFD, LOCK_EX | LOCK_NB) != 0 {
+    fputs("Sunray Scanout is already running — exiting\n", stderr)
     exit(0)
 }
 
@@ -174,24 +193,209 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 }
 
+// MARK: - Headroom patch
+//
+// A small emissive EDR surface whose only job is to keep the display in EDR
+// mode, so the transfer table has headroom to map SDR content into. It is
+// parked behind the camera housing, where there are no physical pixels, so it
+// costs nothing visually. Verified to keep rendering through Space transitions.
+
+final class HeadroomPatch {
+    private var window: NSWindow?
+    private var renderer: Renderer?
+    private let device = MTLCreateSystemDefaultDevice()
+
+    private func patchRect(for screen: NSScreen) -> NSRect {
+        let f = screen.frame
+        // Both auxiliary areas must exist. Defaulting a nil area to zero width
+        // would compute the "notch" as the entire width of the display and park
+        // a full-width emissive band across the top of the screen.
+        if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+            let notchWidth = f.width - left.width - right.width
+            let notchHeight = screen.safeAreaInsets.top
+            if notchWidth > 8, notchHeight > 4 {
+                return NSRect(x: f.minX + left.width + 2, y: f.maxY - notchHeight + 2,
+                              width: notchWidth - 4, height: notchHeight - 4)
+            }
+        }
+        // No notch (external or older panel): a single corner pixel does the job.
+        return NSRect(x: f.maxX - 1, y: f.minY, width: 1, height: 1)
+    }
+
+    func raise(on screen: NSScreen) {
+        guard window == nil, let device else { return }
+        let rect = patchRect(for: screen)
+        let w = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        w.level = .screenSaver
+        w.backgroundColor = .clear
+        w.isOpaque = false
+        w.hasShadow = false
+        w.ignoresMouseEvents = true
+        w.hidesOnDeactivate = false
+        w.canHide = false
+        w.sharingType = .none
+        w.animationBehavior = .none
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+
+        let view = MTKView(frame: NSRect(origin: .zero, size: rect.size), device: device)
+        view.colorPixelFormat = .rgba16Float
+        view.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+        view.wantsLayer = true
+        view.layer?.isOpaque = false
+        view.preferredFramesPerSecond = 10
+        view.clearColor = MTLClearColor(red: 8, green: 8, blue: 8, alpha: 1)
+        (view.layer as? CAMetalLayer)?.wantsExtendedDynamicRangeContent = true
+
+        let r = Renderer(device: device)
+        view.delegate = r
+        renderer = r
+        w.contentView = view
+        w.orderFrontRegardless()
+        window = w
+    }
+
+    func reassert(on screen: NSScreen) {
+        guard let w = window else { raise(on: screen); return }
+        let target = patchRect(for: screen)
+        if w.frame != target { w.setFrame(target, display: false) }
+        if !w.isVisible { w.orderFrontRegardless() }
+    }
+
+    func drop() {
+        window?.orderOut(nil)
+        window = nil
+        renderer = nil
+    }
+}
+
+// MARK: - Transfer table
+//
+// The boost itself. macOS does not clamp the display transfer table to 1.0, so
+// baseline x gain maps SDR content up into the EDR headroom. This is applied at
+// scanout, after all compositing, which is why it survives Space transitions
+// where a compositing-filter overlay does not.
+
+final class TransferTable {
+    static let size = 256
+
+    private var baseline: ([Float], [Float], [Float])?
+
+    var hasBaseline: Bool { baseline != nil }
+
+    /// Captures whatever the system currently holds — display profile, Night
+    /// Shift tint, calibration. Only ever call this from a restored state.
+    ///
+    /// Discards the old baseline on failure rather than keeping it. A stale
+    /// baseline is worse than none: apply() would write an old profile's curve
+    /// over the user's current one, and matchesExpected() would then compare
+    /// against that same stale value and report everything as fine.
+    @discardableResult
+    func captureBaseline(_ display: CGDirectDisplayID) -> Bool {
+        var r = [Float](repeating: 0, count: Self.size)
+        var g = r, b = r
+        var count: UInt32 = 0
+        let err = CGGetDisplayTransferByTable(display, UInt32(Self.size), &r, &g, &b, &count)
+        guard err == .success, count == UInt32(Self.size) else {
+            baseline = nil
+            fputs("Baseline capture failed (err \(err.rawValue), count \(count))\n", stderr)
+            return false
+        }
+        baseline = (r, g, b)
+        return true
+    }
+
+    /// Compared against baseline x gain rather than against our last write, so a
+    /// stale baseline can never validate itself.
+    func matchesExpected(_ display: CGDirectDisplayID, gain: Float) -> Bool {
+        guard let (br, _, _) = baseline else { return false }
+        var r = [Float](repeating: 0, count: Self.size)
+        var g = r, b = r
+        var count: UInt32 = 0
+        guard CGGetDisplayTransferByTable(display, UInt32(Self.size), &r, &g, &b, &count) == .success,
+              count == UInt32(Self.size) else { return false }
+        for i in stride(from: 0, to: Self.size, by: 8) where abs(r[i] - br[i] * gain) > 0.02 {
+            return false
+        }
+        return true
+    }
+
+    func apply(_ display: CGDirectDisplayID, gain: Float) {
+        guard let (br, bg, bb) = baseline else { return }
+        var r = [Float](repeating: 0, count: Self.size)
+        var g = r, b = r
+        for i in 0..<Self.size {
+            r[i] = br[i] * gain
+            g[i] = bg[i] * gain
+            b[i] = bb[i] * gain
+        }
+        let err = CGSetDisplayTransferByTable(display, UInt32(Self.size), &r, &g, &b)
+        if err != .success { fputs("Table apply failed (err \(err.rawValue))\n", stderr) }
+    }
+
+    /// Undo the boost on one display without touching any other.
+    ///
+    /// CGDisplayRestoreColorSyncSettings is global: it resets the transfer table
+    /// on every display for every process, so using it as the routine "off"
+    /// switch discards calibration on external monitors this app never touched,
+    /// and stomps ramps owned by other tools. Writing our own baseline back at
+    /// gain 1.0 is the scoped equivalent. The global reset stays only as a
+    /// fallback for when we never managed to capture a baseline.
+    func restore(_ display: CGDirectDisplayID?) {
+        if let display, baseline != nil {
+            apply(display, gain: 1.0)
+        } else {
+            CGDisplayRestoreColorSyncSettings()
+        }
+    }
+
+    /// Drops to the profile default and forgets our baseline. Only for teardown
+    /// paths where the display is going away and scoping no longer applies.
+    func hardRestore() {
+        baseline = nil
+        CGDisplayRestoreColorSyncSettings()
+    }
+}
+
 // MARK: - App controller
 
 final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     var statusItem: NSStatusItem!
-    var overlayWindow: NSWindow?
-    var boostView: MTKView?
-    var boostRenderer: Renderer?
     var device: MTLDevice!
     var hotkeyRef: EventHotKeyRef?
     var watchdogTimer: Timer?
-    var pendingReassert: DispatchWorkItem?
+    var pendingRebuild: DispatchWorkItem?
+
+    let patch = HeadroomPatch()
+    let table = TransferTable()
+
+    /// Writing the transfer table itself fires a display reconfiguration
+    /// notification. Without this guard the handler treats our own write as an
+    /// external change, adopts the boosted table as the new baseline, and the
+    /// gain compounds on every tick.
+    private var selfInflictedUntil = Date.distantPast
+
+    /// Consecutive watchdog ticks where the table was not what we wrote. Used to
+    /// stop an endless tug-of-war with another process that owns the ramp.
+    private var driftTicks = 0
+    private let maxDriftTicks = 8
+    private var pendingGainApply: DispatchWorkItem?
+
+    /// The watchdog retries activation every few seconds. These keep a failed
+    /// retry from beeping and logging on every tick.
+    private var hasWarnedUnsupported = false
+    private var hasWarnedNoDisplay = false
+
+    /// The gain currently written to the display, so the watchdog can tell its
+    /// own intended change apart from someone else overwriting the table.
+    private var lastWrittenGain: Float?
 
     @Published var isActive = false
     var shouldBeActive = false
     @Published var boostLevel: Double = 2.0
     @Published var maxEDR: CGFloat = 1.0
+    @Published var currentEDR: CGFloat = 1.0
     @Published var activationPulse = 0
-    @Published var splitPreviewEnabled = false
+    @Published var bypassEnabled = false
     @Published private(set) var isPanelVisible = false
 
     private let panelSize = NSSize(width: 330, height: 344)
@@ -215,6 +419,58 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         min(boostLevel, maxBoostLevel)
     }
 
+    /// The gain actually written to the table. Never exceeds the headroom the
+    /// panel currently has, or highlights would clip instead of brightening.
+    var appliedGain: Float {
+        guard isActive, !bypassEnabled else { return 1.0 }
+        let ceiling = max(1.0, Double(currentEDR) - 0.1)
+        return Float(min(effectiveBoostLevel, ceiling))
+    }
+
+    /// Reflects bypass, and the case where headroom forced the gain below the
+    /// requested level — both previously invisible in the UI.
+    var statusLabel: String {
+        guard isActive else { return "Off" }
+        if bypassEnabled { return "Bypassed" }
+        if Double(appliedGain) < effectiveBoostLevel - 0.05 {
+            return "On — limited to \(formattedBoost(Double(appliedGain))) by headroom"
+        }
+        return "On"
+    }
+
+    var builtinDisplay: CGDirectDisplayID? {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &n) == .success else { return nil }
+        for i in 0..<Int(n) where CGDisplayIsBuiltin(ids[i]) != 0 { return ids[i] }
+        return nil
+    }
+
+    /// Strictly the built-in panel, or nil.
+    ///
+    /// Falling back to NSScreen.main here was wrong: when the built-in is
+    /// mirrored or in clamshell it has no NSScreen of its own, and the fallback
+    /// silently handed back the *external* display. Headroom would then be
+    /// measured on one display while the transfer table was written to another
+    /// — reading an external's 1.0 headroom and refusing to boost a perfectly
+    /// capable XDR panel, or parking the emissive patch on the external so the
+    /// built-in never entered EDR mode while the gain was written to it anyway,
+    /// clipping instead of brightening.
+    var builtinScreen: NSScreen? {
+        guard let target = builtinDisplay else { return nil }
+        return NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == target
+        }
+    }
+
+    /// The display and its screen, or nil if the built-in panel is not currently
+    /// something we can drive. Resolved as a pair so no caller can mix a display
+    /// ID from one source with a screen from another.
+    func resolveBuiltin() -> (CGDirectDisplayID, NSScreen)? {
+        guard let display = builtinDisplay, let screen = builtinScreen else { return nil }
+        return (display, screen)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let metalDevice = MTLCreateSystemDefaultDevice() else {
             fputs("No Metal device\n", stderr)
@@ -229,9 +485,17 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         registerGlobalHotkey()
         observeSystemEvents()
 
-        fputs("Sunray XDR ready — click the menu bar icon or press Ctrl+Option+Cmd+V\n", stderr)
-        fputs("Emergency kill: run `sunray-xdr --kill`\n", stderr)
+        fputs("Sunray Scanout ready — click the menu bar icon or press Ctrl+Option+Cmd+V\n", stderr)
+        fputs("Emergency kill: run `sunray-scanout --kill`\n", stderr)
         fputs("Boost range: 1x-\(formattedBoost(maxBoostLevel)) (display EDR headroom: \(formattedBoost(displayEDRHeadroom)))\n", stderr)
+
+        // Upstream always starts off. With start-at-login that is the wrong
+        // default, so the on/off state persists like the boost level does.
+        if UserDefaults.standard.object(forKey: DefaultsKey.enabled) == nil
+            || UserDefaults.standard.bool(forKey: DefaultsKey.enabled) {
+            shouldBeActive = true
+            activate()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -249,7 +513,9 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func refreshDisplayCapabilities() {
-        maxEDR = NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
+        let screen = builtinScreen
+        maxEDR = screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
+        currentEDR = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
     }
 
     private func clampedBoost(_ value: Double) -> Double {
@@ -361,8 +627,8 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         button.image = sunStatusImage(boostLevel: effectiveBoostLevel, isActive: isActive)
         button.title = ""
         button.toolTip = isSupported
-            ? "Sunray XDR: \(isActive ? "On" : "Off")"
-            : "Sunray XDR: unsupported display"
+            ? "Sunray Scanout: \(statusLabel)"
+            : "Sunray Scanout: unsupported display"
     }
 
     private func syncUI() {
@@ -414,12 +680,9 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             object: nil
         )
 
-        workspaceCenter.addObserver(
-            self,
-            selector: #selector(handleSpaceChange),
-            name: NSWorkspace.activeSpaceDidChangeNotification,
-            object: nil
-        )
+        // No activeSpaceDidChange handler. The overlay build needed one to
+        // re-assert itself after every swipe; a scanout table is unaffected by
+        // Space transitions, which is the entire point of this fork.
 
         workspaceCenter.addObserver(
             self,
@@ -428,13 +691,20 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             object: nil
         )
 
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.watchdogCheck()
         }
+        // .common, not the default mode: while a menu is tracking or a modal is
+        // up, the default mode does not run and the watchdog would stall exactly
+        // when the user is interacting with the app.
+        RunLoop.main.add(timer, forMode: .common)
+        watchdogTimer = timer
     }
 
     private func watchdogCheck() {
-        updateEDRHeadroom()
+        let previousHeadroom = currentEDR
+        let previousGain = appliedGain
+        refreshDisplayCapabilities()
 
         guard shouldBeActive else { return }
 
@@ -448,49 +718,87 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
 
         if !isActive {
             activate()
-            fputs("Watchdog — EDR restored, reactivated\n", stderr)
             return
         }
 
-        if let window = overlayWindow, !window.isVisible {
-            window.orderFrontRegardless()
-            fputs("Watchdog — window restored\n", stderr)
-        } else if overlayWindow == nil {
-            isActive = false
-            activate()
-            fputs("Watchdog — XDR recreated\n", stderr)
-        }
-    }
+        guard let (display, screen) = resolveBuiltin() else { return }
+        patch.reassert(on: screen)
 
-    private func updateEDRHeadroom() {
-        let previousEffectiveBoost = effectiveBoostLevel
-        let currentMaxEDR = NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
-        guard abs(currentMaxEDR - maxEDR) > 0.05 else { return }
-
-        let oldMaxEDR = maxEDR
-        maxEDR = currentMaxEDR
-
-        if isActive, abs(effectiveBoostLevel - previousEffectiveBoost) > 0.05 {
-            boostView?.clearColor = clearColorForCurrentBoost()
-            fputs("Effective boost — \(formattedBoost(effectiveBoostLevel))\n", stderr)
+        // Only write when the table is not already what we want. Rewriting on
+        // every tick would generate a reconfiguration notification storm.
+        guard !table.matchesExpected(display, gain: appliedGain) else {
+            driftTicks = 0
+            if abs(previousHeadroom - currentEDR) > 0.05 { syncUI() }
+            return
         }
 
-        fputs("EDR headroom — \(formattedBoost(Double(oldMaxEDR))) to \(formattedBoost(Double(maxEDR)))\n", stderr)
-        syncUI()
+        // A mismatch caused by our OWN gain changing — headroom moved, so
+        // appliedGain re-clamped — is not a foreign process fighting us. Without
+        // this, oscillating headroom would run the drift counter up and the
+        // back-off would freeze the gain at a stale value.
+        if lastWrittenGain.map({ abs($0 - appliedGain) > 0.005 }) ?? true {
+            driftTicks = 0
+        }
+
+        driftTicks += 1
+
+        // Re-apply, do NOT re-baseline. apply() writes baseline x gain
+        // absolutely, so repeating it is idempotent and cannot stack gain. A
+        // full rebuild here would reset ColorSync globally every 3 seconds and,
+        // worse, adopt a foreign ramp as the new baseline the moment any other
+        // process touched the table.
+        if driftTicks <= maxDriftTicks, table.hasBaseline {
+            writeGain(display)
+            if driftTicks == 1 {
+                fputs("Watchdog — table drifted, re-applied at \(formattedBoost(Double(appliedGain)))\n", stderr)
+            }
+        } else if driftTicks == maxDriftTicks + 1 {
+            // Something else owns the ramp and keeps winning. Stop fighting it
+            // every 3 seconds; a real display event will trigger a fresh rebuild.
+            fputs("Watchdog — another process keeps rewriting the transfer table, backing off\n", stderr)
+        }
+
+        if abs(previousHeadroom - currentEDR) > 0.05 || abs(previousGain - appliedGain) > 0.01 { syncUI() }
     }
 
-    @objc private func handleSpaceChange() {
-        guard shouldBeActive, isActive else { return }
-        scheduleReassert(delay: 0.5)
+    /// Re-baseline: only for activation, wake, and display reconfiguration, where
+    /// the underlying profile may genuinely have changed. Restores first so the
+    /// captured baseline is never a boosted table, which is what would let gain
+    /// compound. Bails out if the capture fails rather than applying a stale one.
+    @discardableResult
+    private func rebuild(_ display: CGDirectDisplayID) -> Bool {
+        markSelfInflicted()
+        table.restore(display)
+        guard table.captureBaseline(display) else {
+            markSelfInflicted()
+            fputs("Rebuild aborted — could not capture baseline; left unboosted\n", stderr)
+            return false
+        }
+        writeGain(display)
+        driftTicks = 0
+        return true
+    }
+
+    /// The only place the gain reaches the display. Keeps lastWrittenGain in
+    /// step with reality and brackets the write with the self-inflicted guard.
+    private func writeGain(_ display: CGDirectDisplayID) {
+        markSelfInflicted()
+        table.apply(display, gain: appliedGain)
+        markSelfInflicted()
+        lastWrittenGain = appliedGain
+    }
+
+    private func markSelfInflicted() {
+        selfInflictedUntil = Date().addingTimeInterval(2.0)
     }
 
     @objc private func handleScreenWake() {
         guard shouldBeActive else { return }
-        scheduleReassert(delay: 1.5)
+        scheduleRebuild(delay: 1.5)
     }
 
     @objc private func handleDisplayChange() {
-        let previousEffectiveBoost = effectiveBoostLevel
+        guard Date() >= selfInflictedUntil else { return }
         refreshDisplayCapabilities()
 
         guard isActive, shouldBeActive else {
@@ -505,49 +813,28 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
 
-        if let window = overlayWindow, let screen = NSScreen.main {
-            let targetFrame = overlayFrame(for: screen)
-            if window.frame != targetFrame {
-                applyOverlayFrame(targetFrame)
-                fputs("Display changed — overlay resized\n", stderr)
-            }
-
-            if abs(effectiveBoostLevel - previousEffectiveBoost) > 0.05 {
-                boostView?.clearColor = clearColorForCurrentBoost()
-                fputs("Display changed — effective boost \(formattedBoost(effectiveBoostLevel))\n", stderr)
-            }
-        } else {
-            isActive = false
-            activate()
-            fputs("Display changed — XDR recreated\n", stderr)
-        }
-
+        scheduleRebuild(delay: 1.0)
         syncUI()
     }
 
-    private func scheduleReassert(delay: Double) {
-        pendingReassert?.cancel()
+    private func scheduleRebuild(delay: Double) {
+        pendingRebuild?.cancel()
 
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.shouldBeActive else { return }
-            self.updateEDRHeadroom()
-
-            if let window = self.overlayWindow {
-                if let screen = NSScreen.main {
-                    let targetFrame = self.overlayFrame(for: screen)
-                    if window.frame != targetFrame {
-                        self.applyOverlayFrame(targetFrame)
-                    }
-                }
-                window.orderFrontRegardless()
-            } else if self.isSupported {
-                self.isActive = false
-                self.activate()
-                fputs("Reasserted overlay\n", stderr)
+            guard let self, self.shouldBeActive, self.isActive else { return }
+            // Refresh first: resolving the display before this would let a
+            // rebuild run against a display ID that the reconfiguration we are
+            // responding to has already invalidated.
+            self.refreshDisplayCapabilities()
+            guard let (display, screen) = self.resolveBuiltin() else { return }
+            self.patch.reassert(on: screen)
+            if self.rebuild(display) {
+                fputs("Rebuilt table at \(formattedBoost(Double(self.appliedGain)))\n", stderr)
             }
+            self.syncUI()
         }
 
-        pendingReassert = work
+        pendingRebuild = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
@@ -561,17 +848,29 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             shouldBeActive = true
             activate()
         }
+        UserDefaults.standard.set(shouldBeActive, forKey: DefaultsKey.enabled)
     }
 
     func setBoostLevel(_ value: Double) {
         boostLevel = clampedBoost(value)
         persistBoostLevel()
 
-        if isActive, let view = boostView {
-            view.clearColor = clearColorForCurrentBoost()
+        // Dragging the slider emits a continuous stream of these. A full rebuild
+        // per event would reset ColorSync and recapture the baseline dozens of
+        // times a second — visible flicker plus a reconfiguration storm. Only the
+        // gain is changing, and apply() is idempotent from the existing baseline,
+        // so coalesce into one cheap write.
+        if isActive {
+            pendingGainApply?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isActive, let display = self.builtinDisplay,
+                      self.table.hasBaseline else { return }
+                self.writeGain(display)
+            }
+            pendingGainApply = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
         }
 
-        fputs("XDR level — \(formattedBoost(boostLevel))\n", stderr)
         syncUI()
     }
 
@@ -579,17 +878,16 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         setBoostLevel(maxBoostLevel)
     }
 
-    func toggleSplitPreview() {
-        splitPreviewEnabled.toggle()
+    /// The overlay build offered a half-screen split to compare against. A
+    /// scanout table covers the whole panel and cannot be split, so compare by
+    /// bypassing instead: headroom stays engaged, the gain drops to 1.0.
+    func toggleBypass() {
+        guard isActive, let display = builtinDisplay, table.hasBaseline else { return }
+        bypassEnabled.toggle()
+        // Gain-only change; the baseline is unchanged, so no re-capture.
+        writeGain(display)
 
-        if splitPreviewEnabled, !isActive {
-            shouldBeActive = true
-            activate()
-        } else if isActive, let screen = NSScreen.main {
-            applyOverlayFrame(overlayFrame(for: screen))
-        }
-
-        fputs("Split preview — \(splitPreviewEnabled ? "on" : "off")\n", stderr)
+        fputs("Compare — boost \(bypassEnabled ? "bypassed" : "restored")\n", stderr)
         syncUI()
     }
 
@@ -658,7 +956,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/com.sunray-xdr.agent.plist")
+            .appendingPathComponent("Library/LaunchAgents/com.sunray-scanout.agent.plist")
     }
 
     private var legacyLaunchAgentURL: URL {
@@ -685,7 +983,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         removeLegacyLaunchAgent()
 
         let plist: [String: Any] = [
-            "Label": "com.sunray-xdr",
+            "Label": "com.sunray-scanout",
             "ProgramArguments": [executablePath],
             "RunAtLoad": true,
             "ProcessType": "Interactive"
@@ -696,8 +994,9 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try data.write(to: launchAgentURL, options: .atomic)
-            runProcess("/bin/launchctl", ["unload", launchAgentURL.path])
-            runProcess("/bin/launchctl", ["load", launchAgentURL.path])
+            // Deliberately not loading it here. The job is RunAtLoad, so
+            // loading it now would start a second copy immediately instead of
+            // at the next login, which is what the toggle actually promises.
             fputs("Start at login enabled\n", stderr)
         } catch {
             fputs("Could not enable start at login: \(error.localizedDescription)\n", stderr)
@@ -705,7 +1004,10 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func removeLaunchAgent() {
-        runProcess("/bin/launchctl", ["unload", launchAgentURL.path])
+        // Deliberately no `launchctl unload` of our own label. If this instance
+        // was started by launchd, unloading the job sends it SIGTERM — turning
+        // "don't start at login" into "quit right now". Deleting the plist is
+        // enough: the job simply is not there at the next login.
         do {
             if FileManager.default.fileExists(atPath: launchAgentURL.path) {
                 try FileManager.default.removeItem(at: launchAgentURL)
@@ -732,89 +1034,73 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     func activate() {
         refreshDisplayCapabilities()
         guard isSupported else {
-            shouldBeActive = false
-            NSSound.beep()
+            // Deliberately does NOT clear shouldBeActive. The watchdog exists to
+            // bring the boost back when the display becomes capable again (wake,
+            // clamshell reopen, external unplug); clearing the intent here would
+            // make that recovery impossible and the user would have to re-enable
+            // by hand. Only an explicit toggle clears intent.
+            if !hasWarnedUnsupported {
+                hasWarnedUnsupported = true
+                NSSound.beep()
+                fputs("Display doesn't support XDR — will retry\n", stderr)
+            }
             syncUI()
-            fputs("Display doesn't support XDR\n", stderr)
             return
         }
+        hasWarnedUnsupported = false
 
-        guard let screen = NSScreen.main else { return }
+        // Built-in present but not addressable (mirrored, clamshell): stay off
+        // and let the watchdog retry rather than boosting the wrong display.
+        guard let (display, screen) = resolveBuiltin() else {
+            if !hasWarnedNoDisplay {
+                hasWarnedNoDisplay = true
+                fputs("Built-in display not addressable — will retry\n", stderr)
+            }
+            return
+        }
+        hasWarnedNoDisplay = false
+
         boostLevel = clampedBoost(boostLevel)
         persistBoostLevel()
 
-        let frame = overlayFrame(for: screen)
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.level = .screenSaver
-        window.backgroundColor = .clear
-        window.isOpaque = false
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.hidesOnDeactivate = false
-        window.canHide = false
-        window.sharingType = .none
-        window.animationBehavior = .none
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-
-        let view = MTKView(frame: NSRect(origin: .zero, size: frame.size), device: device)
-        view.colorPixelFormat = .rgba16Float
-        view.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
-        view.layer?.isOpaque = false
-        view.preferredFramesPerSecond = 10
-        view.clearColor = clearColorForCurrentBoost()
-        view.wantsLayer = true
-
-        if let layer = view.layer as? CAMetalLayer {
-            layer.wantsExtendedDynamicRangeContent = true
-        }
-
-        boostRenderer = Renderer(device: device)
-        view.delegate = boostRenderer
-        window.contentView = view
-        window.contentView?.layer?.compositingFilter = "multiply"
-
-        window.alphaValue = 0
-        window.orderFrontRegardless()
-
-        overlayWindow = window
-        boostView = view
-        boostRenderer?.onFirstFrame = { [weak window] in
-            window?.alphaValue = 1
-        }
         isActive = true
-        activationPulse += 1
+        bypassEnabled = false
 
-        fputs("XDR ON — \(formattedBoost(effectiveBoostLevel))\n", stderr)
+        // Raise the headroom patch first — EDR mode has to be up before the
+        // table is written, or the gain would clip against SDR white.
+        patch.raise(on: screen)
+        // Headroom ramps rather than snapping, so give it time to reach full
+        // value before clamping the gain against it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
+            // isActive is re-checked because a deactivate may have landed while
+            // this continuation was in flight; without it a toggle-off during
+            // the ramp window would be undone by a late rebuild.
+            guard let self, self.isActive, self.shouldBeActive else { return }
+            self.refreshDisplayCapabilities()
+            guard self.rebuild(display) else { self.syncUI(); return }
+            self.syncUI()
+            fputs("XDR ON — \(formattedBoost(Double(self.appliedGain))) (headroom \(formattedBoost(Double(self.currentEDR))))\n", stderr)
+        }
+
+        activationPulse += 1
         syncUI()
     }
 
     func deactivate() {
-        overlayWindow?.orderOut(nil)
-        overlayWindow = nil
-        boostView = nil
-        boostRenderer = nil
+        pendingRebuild?.cancel()
+        pendingGainApply?.cancel()
+        markSelfInflicted()
+        // Scoped to our display so an external monitor's calibration survives.
+        table.restore(builtinDisplay)
+        markSelfInflicted()
+        patch.drop()
         isActive = false
-        splitPreviewEnabled = false
+        bypassEnabled = false
+        driftTicks = 0
+        lastWrittenGain = nil
 
         fputs("XDR OFF\n", stderr)
         syncUI()
-    }
-
-    private func overlayFrame(for screen: NSScreen) -> NSRect {
-        guard splitPreviewEnabled else { return screen.frame }
-        var frame = screen.frame
-        frame.size.width = max(1, floor(frame.width / 2))
-        return frame
-    }
-
-    private func applyOverlayFrame(_ frame: NSRect) {
-        overlayWindow?.setFrame(frame, display: false)
-        boostView?.frame = NSRect(origin: .zero, size: frame.size)
-    }
-
-    private func clearColorForCurrentBoost() -> MTLClearColor {
-        let level = effectiveBoostLevel
-        return MTLClearColor(red: level, green: level, blue: level, alpha: 1.0)
     }
 }
 
@@ -1074,7 +1360,6 @@ private struct BoostPanelView: View {
                     Color.primary.opacity(0.08),
                     in: RoundedRectangle(cornerRadius: 28, style: .continuous)
                 )
-                .padding(10)
         }
     }
 
@@ -1096,7 +1381,7 @@ private struct BoostPanelView: View {
                 .animation(.spring(response: 0.24, dampingFraction: 0.7), value: app.isActive)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("Sunray XDR")
+                Text("Sunray Scanout")
                     .font(.system(size: 16, weight: .semibold))
                 Text(app.isSupported ? "Liquid Retina XDR" : "XDR unavailable")
                     .font(.system(size: 11, weight: .medium))
@@ -1147,10 +1432,13 @@ private struct BoostPanelView: View {
         VStack(spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(formattedBoost(app.effectiveBoostLevel))
+                    // The gain actually written, not the slider position. When
+                    // headroom is lower than the requested level these differ,
+                    // and showing the request would be a lie about the screen.
+                    Text(formattedBoost(app.isActive ? Double(app.appliedGain) : app.effectiveBoostLevel))
                         .font(.system(size: 29, weight: .semibold, design: .default))
                         .monospacedDigit()
-                    Text(app.isActive ? "On" : "Off")
+                    Text(app.statusLabel)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -1174,7 +1462,7 @@ private struct BoostPanelView: View {
             HStack {
                 Text("1x")
                 Spacer()
-                Text("3x")
+                Text(formattedBoost(app.maxBoostLevel))
             }
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(.tertiary)
@@ -1213,13 +1501,13 @@ private struct BoostPanelView: View {
                 Spacer()
 
                 utilityIconButton(
-                    symbol: "rectangle.split.2x1",
-                    isActive: app.splitPreviewEnabled,
-                    help: "Split preview"
+                    symbol: "circle.lefthalf.filled",
+                    isActive: app.bypassEnabled,
+                    help: "Compare — temporarily bypass the boost"
                 ) {
-                    app.toggleSplitPreview()
+                    app.toggleBypass()
                 }
-                .disabled(!app.isSupported)
+                .disabled(!app.isSupported || !app.isActive)
 
                 utilityIconButton(
                     symbol: "arrow.clockwise",
@@ -1235,11 +1523,11 @@ private struct BoostPanelView: View {
             compactLabel("keyboard", "Ctrl Option Cmd V")
 
             HStack(spacing: 7) {
-                Image(systemName: "eye.slash")
+                Image(systemName: "rectangle.on.rectangle")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.tertiary)
                     .frame(width: 14)
-                Text("Hidden from screenshots")
+                Text("Survives Space switches")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
 
@@ -1258,7 +1546,7 @@ private struct BoostPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.tertiary)
-                .help("Exit Sunray XDR")
+                .help("Exit Sunray Scanout")
             }
 
             if !app.isSupported {

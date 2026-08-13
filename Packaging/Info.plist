@@ -5,17 +5,17 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Sunray XDR</string>
+    <string>Sunray Scanout</string>
     <key>CFBundleExecutable</key>
-    <string>SunrayXDR</string>
+    <string>SunrayScanout</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>app.sunray-xdr</string>
+    <string>app.sunray-scanout</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Sunray XDR</string>
+    <string>Sunray Scanout</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
