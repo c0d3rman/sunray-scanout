@@ -1,37 +1,53 @@
-# Sunray XDR
+# Sunray Scanout
 
-<p align="center">
-  <img src="Assets/sunray-xdr-demo.gif" alt="Sunray XDR demo" width="365">
-</p>
+Sunray Scanout boosts MacBook Pro XDR brightness beyond the standard SDR limit — and keeps it boosted during Space transitions, where every other app of this kind drops back to normal.
 
-Sunray XDR is a polished macOS app fork of [levelsio/xdr-boost](https://github.com/levelsio/xdr-boost), adding a Liquid Glass menu bar UI, brightness slider, presets, launch-at-login, app icon, packaged builds, and visual polish for everyday users.
+It is a fork of [SimonMaj/sunray-xdr](https://github.com/SimonMaj/sunray-xdr), which is itself a fork of [levelsio/xdr-boost](https://github.com/levelsio/xdr-boost). The menu bar UI is Sunray's. The boost engine is not.
 
-Original concept and core XDR overlay technique by [Pieter Levels](https://github.com/levelsio). This fork keeps the spirit of the original tiny utility and turns it into a friendlier native Mac app.
+## Why This Fork Exists
 
-## Features
+Every app in this family — xdr-boost, Sunray XDR, BrightXDR, BrightIntosh, Vivid — boosts brightness the same way: a full-screen window whose Metal layer uses a `multiply` compositing filter with EDR values above 1.0, blending against whatever is beneath it.
 
-- Boosts screen brightness beyond the standard 500 nit SDR limit using XDR hardware
-- No white tint or washed-out colors; uses multiply compositing to preserve colors
-- Native Liquid Glass menu bar panel on macOS 26+
-- Live brightness slider with a safe 1x-3x range
-- Quick presets for Soft, 2x, and Max
-- Animated sun menu bar icon that reflects the current boost level
-- Subtle panel glow and sun-ray atmosphere when XDR is active
-- Saves your preferred boost level between launches
-- Global keyboard shortcut: **Ctrl+Option+Cmd+V**
-- Optional start with macOS
-- Split preview mode to compare boosted and normal brightness
-- Check for updates button
-- Survives sleep/wake, lid close/open, lock/unlock, and display changes
-- Starts with XDR off so rebooting always gives you a normal screen
-- Emergency kill switch: `sunray-xdr --kill`
-- Single native Swift app, no dependencies
+That technique has a hole in it. Swipe between Spaces and the screen drops to normal brightness for the whole transition.
+
+The cause is specific. macOS composites the Space-switch animation from snapshots captured when the gesture begins, and **those snapshots do not evaluate layer compositing filters**. The overlay's pixels are still there; the blend is not. No window flag changes this — window level, `.stationary`, `.canJoinAllSpaces`, `sharingType`, and the private SkyLight sticky tag all behave identically, and the snapshot predates anything an app could do in reaction.
+
+What the snapshots *do* preserve is EDR. Emissive content above 1.0 keeps its brightness right through the transition. So the boost does not have to die there — it just cannot live in a compositing filter.
 
 ## How It Works
 
-MacBook Pro displays can output up to 1600 nits, but macOS caps regular desktop content at about 500 nits. The extra brightness is reserved for HDR content.
+Two pieces, neither of which is an overlay:
 
-Sunray XDR creates an invisible Metal overlay using `multiply` compositing with EDR (Extended Dynamic Range) values above 1.0. This triggers the display hardware to boost its backlight, making everything brighter while preserving colors.
+1. **A headroom patch.** A tiny emissive EDR surface parked behind the camera notch, where there are no physical pixels. Its only job is to keep the display in EDR mode so headroom exists. It is invisible and costs one 10fps Metal view.
+
+2. **A display transfer table.** `CGSetDisplayTransferByTable(baseline × gain)`. Despite what the documentation implies, macOS does not clamp the table's output to 1.0 — a table topping out at 2.0 reads back as 2.0. That maps SDR content up into the headroom the patch unlocked.
+
+The table is applied at **scanout**, after all compositing. The Space transition has nothing to drop.
+
+The table multiplies the *existing* table rather than replacing it, so display profiles and Night Shift tint survive. Screenshots and screen recordings are unaffected, because captures read the composited framebuffer and the table is applied downstream of it.
+
+### Trade-off
+
+Genuine HDR content clips. SDR is remapped upward into the headroom, so HDR video that wanted to use that range hits the ceiling and flattens to maximum SDR brightness. If you watch HDR video and care about it, use the Compare toggle or turn the boost off. This is inherent to the technique, not an implementation bug.
+
+## Features
+
+- Boosts desktop brightness past the ~500 nit SDR cap using XDR headroom
+- **Survives Space switches, Mission Control, and full-screen transitions**
+- No white tint or lifted blacks; the table scales content rather than veiling it
+- Native Liquid Glass menu bar panel on macOS 26+
+- Live brightness slider, 1x–3x, with Soft / 2x / Max presets
+- Reports the gain actually applied, including when headroom forces it lower
+- Compare toggle to bypass the boost without dropping headroom
+- Animated sun menu bar icon reflecting the current level
+- Remembers both your level and your on/off state between launches
+- Global shortcut: **Ctrl+Option+Cmd+V**
+- Optional start with macOS
+- Survives sleep/wake, lid close/open, lock/unlock, and display changes
+- Scoped teardown: turning it off restores only this display, leaving external monitor calibration alone
+- Backs off instead of fighting other software that writes the display ramp
+- Emergency kill switch: `sunray-scanout --kill`
+- Single native Swift file, no dependencies
 
 ## Requirements
 
@@ -41,114 +57,60 @@ Sunray XDR creates an invisible Metal overlay using `multiply` compositing with 
 
 ## Install
 
-### Easy Install
-
-Download the latest `.dmg` from [Releases](https://github.com/SimonMaj/sunray-xdr/releases), open it, and drag **Sunray XDR.app** to Applications.
-
-If you prefer building from source, download the repository and double-click `Install.command`.
-
-The installer builds Sunray XDR, copies it to `/Applications/Sunray XDR.app`, verifies the app signature, and opens it.
-
-### Build A DMG
-
 ```bash
-make dmg
-```
-
-The packaged DMG will be created in `dist/`.
-
-### Manual Install
-
-```bash
-git clone https://github.com/SimonMaj/sunray-xdr.git
-cd sunray-xdr
+git clone https://github.com/c0d3rman/sunray-scanout.git
+cd sunray-scanout
 ./install.sh
 ```
 
-The built app will also be available at `.build/Sunray XDR.app`.
+The installer builds the app, copies it to `/Applications/Sunray Scanout.app`, verifies the signature, and opens it.
 
-### Command-Line Binary
-
-```bash
-make build
-```
-
-The binary will be at `.build/sunray-xdr`.
-
-### Install To PATH
+### Other Targets
 
 ```bash
-sudo make install
-```
-
-### Start On Login
-
-Use the **Start with macOS** toggle in the app, or:
-
-```bash
-sudo make install
-make launch-agent
-```
-
-### Uninstall
-
-```bash
-make remove-agent
+make app            # build .build/Sunray Scanout.app
+make build          # command-line binary at .build/sunray-scanout
+make dmg            # packaged DMG in dist/
+sudo make install   # install binary to PATH
+make launch-agent   # start on login (or use the in-app toggle)
+make remove-agent   # undo
 sudo make uninstall
 ```
 
 ## Usage
 
-```bash
-# Run the macOS app
-open ".build/Sunray XDR.app"
-
-# Or run the command-line binary with menu bar icon
-sunray-xdr
-
-# Run with custom boost level
-sunray-xdr 2.5
-```
-
-Click the sun icon in your menu bar to:
-
-- Toggle XDR brightness on/off
-- Fine-tune brightness with the slider
-- Choose quick presets
-- Enable start with macOS
-- Quit
-
-### Keyboard Shortcut
-
-**Ctrl+Option+Cmd+V** toggles XDR brightness on/off from anywhere.
+Click the sun icon in the menu bar to toggle the boost, set the level, compare against unboosted, or enable start-at-login. **Ctrl+Option+Cmd+V** toggles from anywhere.
 
 ### Emergency Kill
 
 If something goes wrong and you cannot see your screen:
 
 ```bash
-sunray-xdr --kill
+sunray-scanout --kill
 ```
 
-The kill switch also looks for older `xdr-boost` process names for compatibility.
+The transfer table is also restored automatically whenever the process exits, including on force-kill — CoreGraphics resets the ramp when the process that set it dies.
 
-## Sleep, Lid Close, And Lock Screen
+## Differences From Upstream
 
-A common problem with XDR brightness apps is that closing your laptop or locking the screen kills the brightness boost, and it does not come back when you return. Sunray XDR uses a watchdog to automatically restore brightness after:
+| | Sunray XDR | Sunray Scanout |
+|---|---|---|
+| Boost | Full-screen `multiply` overlay | Display transfer table at scanout |
+| Headroom | The overlay itself | Emissive EDR patch behind the notch |
+| Space swipe | Drops to normal | Unaffected |
+| HDR video | Preserved | Clipped |
+| Compare | Split-screen preview | Bypass toggle |
+| On/off state | Always starts off | Persists across launches |
 
-- Closing and reopening the laptop lid
-- Locking and unlocking the screen
-- Sleep and wake
-- Plugging or unplugging external displays
-- Mission Control / Space changes
-
-If you turned XDR on, it stays on.
+A single-file diff of `Sources/main.swift` covers the whole change; the UI layer is substantially upstream's.
 
 ## Credits
 
-Sunray XDR is based on [levelsio/xdr-boost](https://github.com/levelsio/xdr-boost).
+Original concept and the EDR brightness-boost idea by [Pieter Levels](https://github.com/levelsio) in [xdr-boost](https://github.com/levelsio/xdr-boost).
 
-Original concept and core XDR overlay technique by [Pieter Levels](https://github.com/levelsio). This fork adds the native macOS app experience, Liquid Glass UI, slider, presets, start-at-login support, packaging, icon, and visual refinements.
+The menu bar app — Liquid Glass panel, slider, presets, sun icon, packaging, start-at-login — by [SimonMaj](https://github.com/SimonMaj) in [sunray-xdr](https://github.com/SimonMaj/sunray-xdr). This fork keeps that interface nearly intact and replaces only the mechanism underneath it.
+
+Bugs in this fork are this fork's. Please do not file them upstream.
 
 ## License
 
