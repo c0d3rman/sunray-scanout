@@ -1,0 +1,4 @@
+.build/
+dist/
+run.log
+.DS_Store
