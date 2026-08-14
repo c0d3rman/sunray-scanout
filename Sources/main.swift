@@ -205,26 +205,45 @@ final class HeadroomPatch {
     private var renderer: Renderer?
     private let device = MTLCreateSystemDefaultDevice()
 
-    private func patchRect(for screen: NSScreen) -> NSRect {
+    /// Only the patch's existence matters, not its area: measured on this panel,
+    /// a 1pt patch takes headroom from 1.0 to 3.2, the same as the 181x28 one
+    /// this replaced. Size is the first thing to raise if a future macOS stops
+    /// engaging EDR for something this small.
+    ///
+    /// Filling the notch was actively harmful. `auxiliaryTopLeftArea` and friends
+    /// describe the notch's bounding *box*, but the cutout's lower corners are
+    /// rounded, so a rect filling that box sits outside the arc at those corners
+    /// and shows as bright pixels either side of the notch.
+    private static let patchSize: CGFloat = 1
+
+    private func patchRect(for screen: NSScreen) -> NSRect? {
         let f = screen.frame
+        let size = Self.patchSize
         // Both auxiliary areas must exist. Defaulting a nil area to zero width
         // would compute the "notch" as the entire width of the display and park
         // a full-width emissive band across the top of the screen.
         if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
             let notchWidth = f.width - left.width - right.width
             let notchHeight = screen.safeAreaInsets.top
-            if notchWidth > 8, notchHeight > 4 {
-                return NSRect(x: f.minX + left.width + 2, y: f.maxY - notchHeight + 2,
-                              width: notchWidth - 4, height: notchHeight - 4)
+            if notchWidth > size, notchHeight > size {
+                return NSRect(x: f.minX + left.width + (notchWidth - size) / 2,
+                              y: f.maxY - notchHeight + (notchHeight - size) / 2,
+                              width: size, height: size)
             }
         }
-        // No notch (external or older panel): a single corner pixel does the job.
-        return NSRect(x: f.maxX - 1, y: f.minY, width: 1, height: 1)
+        // No notch: nowhere on this panel can hide a lit pixel. The previous
+        // fallback parked one in the bottom-right corner, which is not hidden at
+        // all — it is a bright dot on the desktop. Report that there is no place
+        // for it instead, and let the caller decline to boost.
+        return nil
     }
 
-    func raise(on screen: NSScreen) {
-        guard window == nil, let device else { return }
-        let rect = patchRect(for: screen)
+    /// - Returns: false when the patch could not be placed, which means EDR mode
+    ///   cannot be engaged and the caller must not write a boosted table.
+    @discardableResult
+    func raise(on screen: NSScreen) -> Bool {
+        if window != nil { return true }
+        guard let device, let rect = patchRect(for: screen) else { return false }
         let w = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
         w.level = .screenSaver
         w.backgroundColor = .clear
@@ -252,13 +271,19 @@ final class HeadroomPatch {
         w.contentView = view
         w.orderFrontRegardless()
         window = w
+        return true
     }
 
-    func reassert(on screen: NSScreen) {
-        guard let w = window else { raise(on: screen); return }
-        let target = patchRect(for: screen)
+    @discardableResult
+    func reassert(on screen: NSScreen) -> Bool {
+        guard let w = window else { return raise(on: screen) }
+        // A display change can move the patch onto a panel with no notch, where
+        // there is no longer anywhere to put it. Drop it rather than leaving it
+        // at stale coordinates that are now on visible glass.
+        guard let target = patchRect(for: screen) else { drop(); return false }
         if w.frame != target { w.setFrame(target, display: false) }
         if !w.isVisible { w.orderFrontRegardless() }
+        return true
     }
 
     func drop() {
@@ -384,6 +409,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     /// retry from beeping and logging on every tick.
     private var hasWarnedUnsupported = false
     private var hasWarnedNoDisplay = false
+    private var hasWarnedNoPatchSite = false
 
     /// The gain currently written to the display, so the watchdog can tell its
     /// own intended change apart from someone else overwriting the table.
@@ -1063,12 +1089,25 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         boostLevel = clampedBoost(boostLevel)
         persistBoostLevel()
 
-        isActive = true
-        bypassEnabled = false
-
         // Raise the headroom patch first — EDR mode has to be up before the
         // table is written, or the gain would clip against SDR white.
-        patch.raise(on: screen)
+        //
+        // The patch only works because it is invisible, and the notch is the only
+        // place on the panel where a lit surface can hide. If it cannot be
+        // placed, decline: a boosted table with no EDR mode behind it clips
+        // highlights instead of brightening them.
+        guard patch.raise(on: screen) else {
+            if !hasWarnedNoPatchSite {
+                hasWarnedNoPatchSite = true
+                fputs("No notch to hide the headroom patch in — boost unavailable\n", stderr)
+            }
+            syncUI()
+            return
+        }
+        hasWarnedNoPatchSite = false
+
+        isActive = true
+        bypassEnabled = false
         // Headroom ramps rather than snapping, so give it time to reach full
         // value before clamping the gain against it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
@@ -1625,7 +1664,21 @@ app.setActivationPolicy(.accessory)
 let delegate = XDRApp()
 app.delegate = delegate
 
-signal(SIGINT) { _ in exit(0) }
-signal(SIGTERM) { _ in exit(0) }
+// SIGTERM is how `--kill`, `launchctl unload` and logout all stop us, so it is
+// the path that most needs to put the display back. `signal(2)` handlers ran
+// `exit(0)` directly, which skips applicationWillTerminate — the boosted
+// transfer table stayed applied with no process left alive to restore it, and
+// the documented emergency kill was the one route that could not clean up.
+//
+// A dispatch source delivers on the main queue instead of in signal context, so
+// the normal AppKit termination path (and with it deactivate/restore) can run.
+// SIG_IGN stops the default disposition from killing us first.
+let terminationSignals: [DispatchSourceSignal] = [SIGINT, SIGTERM].map { number in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler { NSApp.terminate(nil) }
+    source.resume()
+    return source
+}
 
 app.run()
