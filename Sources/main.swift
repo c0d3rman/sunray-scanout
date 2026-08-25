@@ -6,6 +6,7 @@ import SwiftUI
 private enum DefaultsKey {
     static let boostLevel = "boostLevel"
     static let enabled = "enabled"
+    static let disabledDisplays = "disabledDisplays"
 }
 
 private func formattedBoost(_ value: Double) -> String {
@@ -397,8 +398,15 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     @Published var activationPulse = 0
     @Published var bypassEnabled = false
     @Published private(set) var isPanelVisible = false
+    @Published var disabledDisplayNames: Set<String> = []
 
-    private let panelSize = NSSize(width: 330, height: 344)
+    private var panelSize: NSSize {
+        let displayRowHeight: CGFloat = 28
+        let sectionOverhead: CGFloat = 32  // label + divider
+        let displayCount = CGFloat(resolveActiveDisplays().count)
+        let extra = displayCount > 0 ? sectionOverhead + displayCount * displayRowHeight : 0
+        return NSSize(width: 330, height: 344 + extra)
+    }
     private var panelWindow: NSPanel?
     private var popoverController: ControlPanelViewController!
     private var eventMonitor: Any?
@@ -411,6 +419,69 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         let count = resolveActiveDisplays().count
         if count <= 1 { return "Liquid Retina XDR" }
         return "Liquid Retina XDR + \(count - 1) display\(count > 2 ? "s" : "")"
+    }
+
+    struct DisplayItem: Identifiable {
+        let id: CGDirectDisplayID
+        let name: String
+        let isBuiltin: Bool
+        var enabled: Bool
+    }
+
+    var activeDisplayItems: [DisplayItem] {
+        resolveActiveDisplays().map { (displayID, screen) in
+            DisplayItem(
+                id: displayID,
+                name: screen.localizedName,
+                isBuiltin: CGDisplayIsBuiltin(displayID) != 0,
+                enabled: isDisplayEnabled(displayID)
+            )
+        }
+    }
+
+    func isDisplayEnabled(_ displayID: CGDirectDisplayID) -> Bool {
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+        }) else { return true }
+        return !disabledDisplayNames.contains(screen.localizedName)
+    }
+
+    func setDisplayEnabled(_ enabled: Bool, forName name: String) {
+        if enabled {
+            disabledDisplayNames.remove(name)
+        } else {
+            disabledDisplayNames.insert(name)
+        }
+        UserDefaults.standard.set(Array(disabledDisplayNames), forKey: DefaultsKey.disabledDisplays)
+
+        // Apply or withdraw the boost for this specific display immediately.
+        if let (displayID, screen) = resolveActiveDisplays().first(where: { $0.1.localizedName == name }) {
+            if enabled && isActive {
+                patch(for: displayID).raise(on: screen)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.rebuild(displayID)
+                    self.syncUI()
+                }
+            } else if !enabled {
+                table(for: displayID).restore(displayID)
+                displayPatches[displayID]?.drop()
+                displayPatches.removeValue(forKey: displayID)
+                displayTables.removeValue(forKey: displayID)
+                fputs("Display boost disabled for \(name)\n", stderr)
+            }
+        }
+        syncUI()
+    }
+
+    /// Active displays that have not been individually disabled by the user.
+    func resolveEnabledDisplays() -> [(CGDirectDisplayID, NSScreen)] {
+        resolveActiveDisplays().filter { isDisplayEnabled($0.0) }
+    }
+
+    private func loadDisabledDisplays() {
+        let arr = UserDefaults.standard.stringArray(forKey: DefaultsKey.disabledDisplays) ?? []
+        disabledDisplayNames = Set(arr)
     }
 
     var maxBoostLevel: Double {
@@ -515,6 +586,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         device = metalDevice
         refreshDisplayCapabilities()
         loadInitialBoostLevel()
+        loadDisabledDisplays()
         setupStatusBar()
         setupPopover()
         registerGlobalHotkey()
@@ -598,6 +670,12 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func showPanel(relativeTo button: NSStatusBarButton) {
+        // Recreate the panel window if the display count changed (different size needed).
+        let size = panelSize
+        if let existing = panelWindow, existing.frame.size.height != size.height {
+            existing.orderOut(nil)
+            panelWindow = nil
+        }
         let panel = panelWindow ?? makePanelWindow()
         panelWindow = panel
 
@@ -756,38 +834,32 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
 
-        let activeDisplays = resolveActiveDisplays()
-        guard !activeDisplays.isEmpty else { return }
+        let enabledDisplays = resolveEnabledDisplays()
+        guard !enabledDisplays.isEmpty else { return }
 
         // Reassert headroom patches and check whether any display's table has drifted.
         var anyMismatch = false
-        for (display, screen) in activeDisplays {
+        for (display, screen) in enabledDisplays {
             patch(for: display).reassert(on: screen)
             if !table(for: display).matchesExpected(display, gain: appliedGain) {
                 anyMismatch = true
             }
         }
 
-        // Only write when the table is not already what we want. Rewriting on
-        // every tick would generate a reconfiguration notification storm.
         if !anyMismatch {
             driftTicks = 0
             if abs(previousHeadroom - currentEDR) > 0.05 { syncUI() }
             return
         }
 
-        // A mismatch caused by our OWN gain changing — headroom moved, so
-        // appliedGain re-clamped — is not a foreign process fighting us.
         if lastWrittenGain.map({ abs($0 - appliedGain) > 0.005 }) ?? true {
             driftTicks = 0
         }
 
         driftTicks += 1
 
-        // Re-apply to all displays. apply() is idempotent so writing every
-        // display even if only one drifted is safe.
         if driftTicks <= maxDriftTicks {
-            for (display, _) in activeDisplays {
+            for (display, _) in enabledDisplays {
                 let t = table(for: display)
                 if t.hasBaseline { writeGain(display) }
             }
@@ -867,7 +939,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             // rebuild run against a display ID that the reconfiguration we are
             // responding to has already invalidated.
             self.refreshDisplayCapabilities()
-            for (display, screen) in self.resolveActiveDisplays() {
+            for (display, screen) in self.resolveEnabledDisplays() {
                 self.patch(for: display).reassert(on: screen)
                 if self.rebuild(display) {
                     fputs("Rebuilt table on display \(display) at \(formattedBoost(Double(self.appliedGain)))\n", stderr)
@@ -906,7 +978,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             pendingGainApply?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isActive else { return }
-                for (display, t) in self.displayTables where t.hasBaseline {
+                for (display, t) in self.displayTables where t.hasBaseline && self.isDisplayEnabled(display) {
                     self.writeGain(display)
                 }
             }
@@ -928,7 +1000,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         guard isActive, !displayTables.isEmpty else { return }
         bypassEnabled.toggle()
         // Gain-only change; the baseline is unchanged, so no re-capture.
-        for (display, t) in displayTables where t.hasBaseline {
+        for (display, t) in displayTables where t.hasBaseline && isDisplayEnabled(display) {
             writeGain(display)
         }
         fputs("Compare — boost \(bypassEnabled ? "bypassed" : "restored")\n", stderr)
@@ -1093,11 +1165,11 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
         hasWarnedUnsupported = false
 
-        let activeDisplays = resolveActiveDisplays()
-        guard !activeDisplays.isEmpty else {
+        let enabledDisplays = resolveEnabledDisplays()
+        guard !enabledDisplays.isEmpty else {
             if !hasWarnedNoDisplay {
                 hasWarnedNoDisplay = true
-                fputs("No active displays found — will retry\n", stderr)
+                fputs("No enabled displays found — will retry\n", stderr)
             }
             return
         }
@@ -1109,20 +1181,17 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         isActive = true
         bypassEnabled = false
 
-        // Raise the headroom patch on every display first — EDR mode has to be
-        // up before the table is written, or the gain clips against SDR white.
-        for (display, screen) in activeDisplays {
+        // Raise the headroom patch on every enabled display first.
+        for (display, screen) in enabledDisplays {
             patch(for: display).raise(on: screen)
         }
         // Headroom ramps rather than snapping, so give it time to reach full
         // value before clamping the gain against it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
-            // isActive is re-checked because a deactivate may have landed while
-            // this continuation was in flight.
             guard let self, self.isActive, self.shouldBeActive else { return }
             self.refreshDisplayCapabilities()
             var anySuccess = false
-            for (display, _) in self.resolveActiveDisplays() {
+            for (display, _) in self.resolveEnabledDisplays() {
                 if self.rebuild(display) { anySuccess = true }
             }
             guard anySuccess else { self.syncUI(); return }
@@ -1395,7 +1464,7 @@ private struct BoostPanelView: View {
                     .frame(width: 292)
                     .padding(18)
             }
-                .frame(width: 330, height: 344)
+                .frame(width: 330)
                 .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                 .overlay { activationGlowOverlay }
                 .onChange(of: app.activationPulse) { _, _ in
@@ -1418,8 +1487,48 @@ private struct BoostPanelView: View {
             header
             Divider().opacity(0.38)
             controls
+            if !app.activeDisplayItems.isEmpty {
+                Divider().opacity(0.26)
+                displaysSection
+            }
             Divider().opacity(0.26)
             settings
+        }
+    }
+
+    private var displaysSection: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text("DISPLAYS")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .tracking(0.8)
+                Spacer()
+            }
+            ForEach(app.activeDisplayItems) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: item.isBuiltin ? "macbook" : "display")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(item.enabled ? .secondary : .tertiary)
+                        .frame(width: 14)
+                    Text(item.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(item.enabled ? .primary : .secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { item.enabled },
+                        set: { app.setDisplayEnabled($0, forName: item.name) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .scaleEffect(0.75, anchor: .trailing)
+                    .tint(.yellow)
+                    .disabled(!app.isActive)
+                }
+                .frame(height: 24)
+                .opacity(app.isActive ? 1 : 0.48)
+            }
         }
     }
 
