@@ -365,8 +365,8 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     var watchdogTimer: Timer?
     var pendingRebuild: DispatchWorkItem?
 
-    let patch = HeadroomPatch()
-    let table = TransferTable()
+    var displayPatches: [CGDirectDisplayID: HeadroomPatch] = [:]
+    var displayTables: [CGDirectDisplayID: TransferTable] = [:]
 
     /// Writing the transfer table itself fires a display reconfiguration
     /// notification. Without this guard the handler treats our own write as an
@@ -405,6 +405,12 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     var isSupported: Bool {
         maxEDR > 1.0
+    }
+
+    var displaySubtitle: String {
+        let count = resolveActiveDisplays().count
+        if count <= 1 { return "Liquid Retina XDR" }
+        return "Liquid Retina XDR + \(count - 1) display\(count > 2 ? "s" : "")"
     }
 
     var maxBoostLevel: Double {
@@ -469,6 +475,35 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     func resolveBuiltin() -> (CGDirectDisplayID, NSScreen)? {
         guard let display = builtinDisplay, let screen = builtinScreen else { return nil }
         return (display, screen)
+    }
+
+    /// All currently active displays paired with their NSScreen. Includes the
+    /// built-in and every connected external monitor.
+    func resolveActiveDisplays() -> [(CGDirectDisplayID, NSScreen)] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &n) == .success else { return [] }
+        return (0..<Int(n)).compactMap { i in
+            let displayID = ids[i]
+            guard let screen = NSScreen.screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+            }) else { return nil }
+            return (displayID, screen)
+        }
+    }
+
+    private func patch(for displayID: CGDirectDisplayID) -> HeadroomPatch {
+        if let p = displayPatches[displayID] { return p }
+        let p = HeadroomPatch()
+        displayPatches[displayID] = p
+        return p
+    }
+
+    private func table(for displayID: CGDirectDisplayID) -> TransferTable {
+        if let t = displayTables[displayID] { return t }
+        let t = TransferTable()
+        displayTables[displayID] = t
+        return t
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -721,40 +756,45 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
 
-        guard let (display, screen) = resolveBuiltin() else { return }
-        patch.reassert(on: screen)
+        let activeDisplays = resolveActiveDisplays()
+        guard !activeDisplays.isEmpty else { return }
+
+        // Reassert headroom patches and check whether any display's table has drifted.
+        var anyMismatch = false
+        for (display, screen) in activeDisplays {
+            patch(for: display).reassert(on: screen)
+            if !table(for: display).matchesExpected(display, gain: appliedGain) {
+                anyMismatch = true
+            }
+        }
 
         // Only write when the table is not already what we want. Rewriting on
         // every tick would generate a reconfiguration notification storm.
-        guard !table.matchesExpected(display, gain: appliedGain) else {
+        if !anyMismatch {
             driftTicks = 0
             if abs(previousHeadroom - currentEDR) > 0.05 { syncUI() }
             return
         }
 
         // A mismatch caused by our OWN gain changing — headroom moved, so
-        // appliedGain re-clamped — is not a foreign process fighting us. Without
-        // this, oscillating headroom would run the drift counter up and the
-        // back-off would freeze the gain at a stale value.
+        // appliedGain re-clamped — is not a foreign process fighting us.
         if lastWrittenGain.map({ abs($0 - appliedGain) > 0.005 }) ?? true {
             driftTicks = 0
         }
 
         driftTicks += 1
 
-        // Re-apply, do NOT re-baseline. apply() writes baseline x gain
-        // absolutely, so repeating it is idempotent and cannot stack gain. A
-        // full rebuild here would reset ColorSync globally every 3 seconds and,
-        // worse, adopt a foreign ramp as the new baseline the moment any other
-        // process touched the table.
-        if driftTicks <= maxDriftTicks, table.hasBaseline {
-            writeGain(display)
+        // Re-apply to all displays. apply() is idempotent so writing every
+        // display even if only one drifted is safe.
+        if driftTicks <= maxDriftTicks {
+            for (display, _) in activeDisplays {
+                let t = table(for: display)
+                if t.hasBaseline { writeGain(display) }
+            }
             if driftTicks == 1 {
                 fputs("Watchdog — table drifted, re-applied at \(formattedBoost(Double(appliedGain)))\n", stderr)
             }
         } else if driftTicks == maxDriftTicks + 1 {
-            // Something else owns the ramp and keeps winning. Stop fighting it
-            // every 3 seconds; a real display event will trigger a fresh rebuild.
             fputs("Watchdog — another process keeps rewriting the transfer table, backing off\n", stderr)
         }
 
@@ -767,9 +807,10 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     /// compound. Bails out if the capture fails rather than applying a stale one.
     @discardableResult
     private func rebuild(_ display: CGDirectDisplayID) -> Bool {
+        let t = table(for: display)
         markSelfInflicted()
-        table.restore(display)
-        guard table.captureBaseline(display) else {
+        t.restore(display)
+        guard t.captureBaseline(display) else {
             markSelfInflicted()
             fputs("Rebuild aborted — could not capture baseline; left unboosted\n", stderr)
             return false
@@ -783,7 +824,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     /// step with reality and brackets the write with the self-inflicted guard.
     private func writeGain(_ display: CGDirectDisplayID) {
         markSelfInflicted()
-        table.apply(display, gain: appliedGain)
+        table(for: display).apply(display, gain: appliedGain)
         markSelfInflicted()
         lastWrittenGain = appliedGain
     }
@@ -826,10 +867,11 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             // rebuild run against a display ID that the reconfiguration we are
             // responding to has already invalidated.
             self.refreshDisplayCapabilities()
-            guard let (display, screen) = self.resolveBuiltin() else { return }
-            self.patch.reassert(on: screen)
-            if self.rebuild(display) {
-                fputs("Rebuilt table at \(formattedBoost(Double(self.appliedGain)))\n", stderr)
+            for (display, screen) in self.resolveActiveDisplays() {
+                self.patch(for: display).reassert(on: screen)
+                if self.rebuild(display) {
+                    fputs("Rebuilt table on display \(display) at \(formattedBoost(Double(self.appliedGain)))\n", stderr)
+                }
             }
             self.syncUI()
         }
@@ -863,9 +905,10 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         if isActive {
             pendingGainApply?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.isActive, let display = self.builtinDisplay,
-                      self.table.hasBaseline else { return }
-                self.writeGain(display)
+                guard let self, self.isActive else { return }
+                for (display, t) in self.displayTables where t.hasBaseline {
+                    self.writeGain(display)
+                }
             }
             pendingGainApply = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
@@ -882,11 +925,12 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     /// scanout table covers the whole panel and cannot be split, so compare by
     /// bypassing instead: headroom stays engaged, the gain drops to 1.0.
     func toggleBypass() {
-        guard isActive, let display = builtinDisplay, table.hasBaseline else { return }
+        guard isActive, !displayTables.isEmpty else { return }
         bypassEnabled.toggle()
         // Gain-only change; the baseline is unchanged, so no re-capture.
-        writeGain(display)
-
+        for (display, t) in displayTables where t.hasBaseline {
+            writeGain(display)
+        }
         fputs("Compare — boost \(bypassEnabled ? "bypassed" : "restored")\n", stderr)
         syncUI()
     }
@@ -1049,12 +1093,11 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
         hasWarnedUnsupported = false
 
-        // Built-in present but not addressable (mirrored, clamshell): stay off
-        // and let the watchdog retry rather than boosting the wrong display.
-        guard let (display, screen) = resolveBuiltin() else {
+        let activeDisplays = resolveActiveDisplays()
+        guard !activeDisplays.isEmpty else {
             if !hasWarnedNoDisplay {
                 hasWarnedNoDisplay = true
-                fputs("Built-in display not addressable — will retry\n", stderr)
+                fputs("No active displays found — will retry\n", stderr)
             }
             return
         }
@@ -1066,18 +1109,23 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         isActive = true
         bypassEnabled = false
 
-        // Raise the headroom patch first — EDR mode has to be up before the
-        // table is written, or the gain would clip against SDR white.
-        patch.raise(on: screen)
+        // Raise the headroom patch on every display first — EDR mode has to be
+        // up before the table is written, or the gain clips against SDR white.
+        for (display, screen) in activeDisplays {
+            patch(for: display).raise(on: screen)
+        }
         // Headroom ramps rather than snapping, so give it time to reach full
         // value before clamping the gain against it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
             // isActive is re-checked because a deactivate may have landed while
-            // this continuation was in flight; without it a toggle-off during
-            // the ramp window would be undone by a late rebuild.
+            // this continuation was in flight.
             guard let self, self.isActive, self.shouldBeActive else { return }
             self.refreshDisplayCapabilities()
-            guard self.rebuild(display) else { self.syncUI(); return }
+            var anySuccess = false
+            for (display, _) in self.resolveActiveDisplays() {
+                if self.rebuild(display) { anySuccess = true }
+            }
+            guard anySuccess else { self.syncUI(); return }
             self.syncUI()
             fputs("XDR ON — \(formattedBoost(Double(self.appliedGain))) (headroom \(formattedBoost(Double(self.currentEDR))))\n", stderr)
         }
@@ -1090,10 +1138,12 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         pendingRebuild?.cancel()
         pendingGainApply?.cancel()
         markSelfInflicted()
-        // Scoped to our display so an external monitor's calibration survives.
-        table.restore(builtinDisplay)
+        // Restore each display's own baseline so other monitors' calibration survives.
+        for (display, t) in displayTables { t.restore(display) }
         markSelfInflicted()
-        patch.drop()
+        for (_, p) in displayPatches { p.drop() }
+        displayPatches.removeAll()
+        displayTables.removeAll()
         isActive = false
         bypassEnabled = false
         driftTicks = 0
@@ -1383,7 +1433,7 @@ private struct BoostPanelView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Sunray Scanout")
                     .font(.system(size: 16, weight: .semibold))
-                Text(app.isSupported ? "Liquid Retina XDR" : "XDR unavailable")
+                Text(app.isSupported ? app.displaySubtitle : "XDR unavailable")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
