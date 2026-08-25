@@ -16,12 +16,16 @@ VERSION="${1:-}"
 
 cd "$REPO"
 
-# Stamp version into the bundle plist (CFBundleShortVersionString + CFBundleVersion).
-/usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $VERSION" Packaging/Info.plist
-/usr/libexec/PlistBuddy -c "Set CFBundleVersion $VERSION" Packaging/Info.plist
-
 [ "${2:-}" = "--clean" ] && make clean
 
 make app
+
+# Stamp version into the COPY inside the bundle — never the tracked source plist.
+BUNDLE=".build/Sunray Scanout.app"
+BUNDLE_PLIST="${BUNDLE}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $VERSION" "${BUNDLE_PLIST}"
+/usr/libexec/PlistBuddy -c "Set CFBundleVersion $VERSION" "${BUNDLE_PLIST}"
+# Re-sign after touching the bundle plist.
+codesign --force --deep --sign "-" "${BUNDLE}" >/dev/null
 
 echo "Built Sunray Scanout $VERSION → .build/Sunray Scanout.app"

@@ -378,6 +378,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     /// Consecutive watchdog ticks where the table was not what we wrote. Used to
     /// stop an endless tug-of-war with another process that owns the ramp.
     private var driftTicks = 0
+    private var driftingDisplayIDs: Set<CGDirectDisplayID> = []
     private let maxDriftTicks = 8
     private var pendingGainApply: DispatchWorkItem?
 
@@ -440,36 +441,42 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func isDisplayEnabled(_ displayID: CGDirectDisplayID) -> Bool {
-        guard let screen = NSScreen.screens.first(where: {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
-        }) else { return true }
-        return !disabledDisplayNames.contains(screen.localizedName)
+        return !disabledDisplayNames.contains(displayPersistenceKey(displayID))
     }
 
-    func setDisplayEnabled(_ enabled: Bool, forName name: String) {
+    func setDisplayEnabled(_ enabled: Bool, forDisplay displayID: CGDirectDisplayID) {
+        let key = displayPersistenceKey(displayID)
         if enabled {
-            disabledDisplayNames.remove(name)
+            disabledDisplayNames.remove(key)
         } else {
-            disabledDisplayNames.insert(name)
+            disabledDisplayNames.insert(key)
         }
         UserDefaults.standard.set(Array(disabledDisplayNames), forKey: DefaultsKey.disabledDisplays)
 
+        let displayName = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+        })?.localizedName ?? "Display \(displayID)"
+
         // Apply or withdraw the boost for this specific display immediately.
-        if let (displayID, screen) = resolveActiveDisplays().first(where: { $0.1.localizedName == name }) {
-            if enabled && isActive {
-                patch(for: displayID).raise(on: screen)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
-                    guard let self, self.isActive else { return }
-                    self.rebuild(displayID)
-                    self.syncUI()
-                }
-            } else if !enabled {
-                table(for: displayID).restore(displayID)
-                displayPatches[displayID]?.drop()
-                displayPatches.removeValue(forKey: displayID)
-                displayTables.removeValue(forKey: displayID)
-                fputs("Display boost disabled for \(name)\n", stderr)
+        if enabled && isActive, let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+        }) {
+            patch(for: displayID).raise(on: screen)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
+                guard let self, self.isActive, self.shouldBeActive else { return }
+                self.rebuild(displayID)
+                self.syncUI()
             }
+        } else if !enabled {
+            // Only restore if we captured a baseline — otherwise TransferTable.restore()
+            // falls through to CGDisplayRestoreColorSyncSettings() which is global.
+            if displayTables[displayID]?.hasBaseline == true {
+                displayTables[displayID]?.restore(displayID)
+            }
+            displayPatches[displayID]?.drop()
+            displayPatches.removeValue(forKey: displayID)
+            displayTables.removeValue(forKey: displayID)
+            fputs("Display boost disabled for \(displayName)\n", stderr)
         }
         syncUI()
     }
@@ -551,9 +558,10 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     /// All currently active displays paired with their NSScreen. Includes the
     /// built-in and every connected external monitor.
     func resolveActiveDisplays() -> [(CGDirectDisplayID, NSScreen)] {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var n: UInt32 = 0
-        guard CGGetActiveDisplayList(16, &ids, &n) == .success else { return [] }
+        guard CGGetActiveDisplayList(0, nil, &n) == .success, n > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
+        guard CGGetActiveDisplayList(n, &ids, &n) == .success else { return [] }
         return (0..<Int(n)).compactMap { i in
             let displayID = ids[i]
             guard let screen = NSScreen.screens.first(where: {
@@ -561,6 +569,31 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             }) else { return nil }
             return (displayID, screen)
         }
+    }
+
+    /// A stable per-unit hardware key used for UserDefaults persistence.
+    /// Uses the display's serial number when available, falling back to
+    /// vendor+model+unit so two identical monitors on the same machine still get
+    /// distinct keys.
+    private func displayPersistenceKey(_ displayID: CGDirectDisplayID) -> String {
+        let serial = CGDisplaySerialNumber(displayID)
+        if serial != 0 { return "serial-\(serial)" }
+        let vendor = CGDisplayVendorNumber(displayID)
+        let model  = CGDisplayModelNumber(displayID)
+        let unit   = CGDisplayUnitNumber(displayID)
+        return "disp-\(vendor)-\(model)-\(unit)"
+    }
+
+    /// Per-display gain, clamped to that display's own EDR headroom.
+    /// External SDR monitors have a headroom of 1.0 and must not receive a
+    /// gain above that — otherwise the transfer table clips near-white content.
+    private func perDisplayGain(_ display: CGDirectDisplayID) -> Float {
+        guard isActive, !bypassEnabled else { return 1.0 }
+        let screenEDR = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
+        })?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
+        let ceiling = max(1.0, Double(screenEDR) - 0.1)
+        return Float(min(effectiveBoostLevel, ceiling))
     }
 
     private func patch(for displayID: CGDirectDisplayID) -> HeadroomPatch {
@@ -837,24 +870,30 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         let enabledDisplays = resolveEnabledDisplays()
         guard !enabledDisplays.isEmpty else { return }
 
-        // Reassert headroom patches and check whether any display's table has drifted.
-        var anyMismatch = false
+        // Reassert headroom patches and check which displays' tables have drifted.
+        var currentlyDrifting: Set<CGDirectDisplayID> = []
         for (display, screen) in enabledDisplays {
             patch(for: display).reassert(on: screen)
-            if !table(for: display).matchesExpected(display, gain: appliedGain) {
-                anyMismatch = true
+            if !table(for: display).matchesExpected(display, gain: perDisplayGain(display)) {
+                currentlyDrifting.insert(display)
             }
         }
 
-        if !anyMismatch {
+        if currentlyDrifting.isEmpty {
             driftTicks = 0
+            driftingDisplayIDs = []
             if abs(previousHeadroom - currentEDR) > 0.05 { syncUI() }
             return
         }
 
-        if lastWrittenGain.map({ abs($0 - appliedGain) > 0.005 }) ?? true {
+        // Reset the counter when the drifting set changes (a display stopped or
+        // started drifting) or the intended gain changed. This prevents one
+        // persistently-drifting display from silencing the watchdog for all others.
+        if currentlyDrifting != driftingDisplayIDs
+            || (lastWrittenGain.map({ abs($0 - appliedGain) > 0.005 }) ?? true) {
             driftTicks = 0
         }
+        driftingDisplayIDs = currentlyDrifting
 
         driftTicks += 1
 
@@ -881,7 +920,10 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     private func rebuild(_ display: CGDirectDisplayID) -> Bool {
         let t = table(for: display)
         markSelfInflicted()
-        t.restore(display)
+        // Only restore if we have a baseline; without one, TransferTable.restore()
+        // falls through to the global CGDisplayRestoreColorSyncSettings() which
+        // resets every display's transfer table for every process on the machine.
+        if t.hasBaseline { t.restore(display) }
         guard t.captureBaseline(display) else {
             markSelfInflicted()
             fputs("Rebuild aborted — could not capture baseline; left unboosted\n", stderr)
@@ -895,10 +937,11 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     /// The only place the gain reaches the display. Keeps lastWrittenGain in
     /// step with reality and brackets the write with the self-inflicted guard.
     private func writeGain(_ display: CGDirectDisplayID) {
+        let gain = perDisplayGain(display)
         markSelfInflicted()
-        table(for: display).apply(display, gain: appliedGain)
+        table(for: display).apply(display, gain: gain)
         markSelfInflicted()
-        lastWrittenGain = appliedGain
+        lastWrittenGain = appliedGain  // tracks global intent for drift-change detection
     }
 
     private func markSelfInflicted() {
@@ -1216,6 +1259,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         isActive = false
         bypassEnabled = false
         driftTicks = 0
+        driftingDisplayIDs = []
         lastWrittenGain = nil
 
         fputs("XDR OFF\n", stderr)
@@ -1518,7 +1562,7 @@ private struct BoostPanelView: View {
                     Spacer()
                     Toggle("", isOn: Binding(
                         get: { item.enabled },
-                        set: { app.setDisplayEnabled($0, forName: item.name) }
+                        set: { app.setDisplayEnabled($0, forDisplay: item.id) }
                     ))
                     .toggleStyle(.switch)
                     .labelsHidden()
