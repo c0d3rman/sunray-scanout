@@ -405,6 +405,12 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     private let maxDriftTicks = 8
     private var pendingGainApply: DispatchWorkItem?
 
+    /// Drives the gain up in step with the headroom while macOS ramps it after
+    /// the patch appears. Measured on this panel: headroom leaves 1.2 about
+    /// 0.1s after the patch is shown, passes 2.1 at ~0.6s and 3.1 at ~0.9s.
+    private var rampTimer: Timer?
+    private static let rampTimeout: TimeInterval = 4.0
+
     /// The watchdog retries activation every few seconds. These keep a failed
     /// retry from beeping and logging on every tick.
     private var hasWarnedUnsupported = false
@@ -540,8 +546,42 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func refreshDisplayCapabilities() {
         let screen = builtinScreen
-        maxEDR = screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
-        currentEDR = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
+        let newMax = screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
+        let newCurrent = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
+        // @Published fires on every assignment, equal or not. The ramp follower
+        // calls this at 60Hz, so only assign real changes.
+        if maxEDR != newMax { maxEDR = newMax }
+        if currentEDR != newCurrent { currentEDR = newCurrent }
+    }
+
+    /// Re-clamps the gain against the live headroom until it reaches the
+    /// requested level, instead of waiting a fixed time and writing it in one
+    /// step. Brightness then rises as fast as macOS hands out headroom.
+    private func followHeadroomRamp(_ display: CGDirectDisplayID) {
+        rampTimer?.invalidate()
+        let start = Date()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self, self.isActive, self.shouldBeActive, self.table.hasBaseline else {
+                timer.invalidate()
+                self?.rampTimer = nil
+                return
+            }
+            self.refreshDisplayCapabilities()
+            // Headroom moves in steps every ~50ms; skip writes that would not
+            // change the table, since each one fires a reconfiguration event.
+            if self.lastWrittenGain.map({ abs($0 - self.appliedGain) >= 0.01 }) ?? true {
+                self.writeGain(display)
+            }
+            let reached = Double(self.appliedGain) >= self.effectiveBoostLevel - 0.005 || self.bypassEnabled
+            if reached || Date().timeIntervalSince(start) > Self.rampTimeout {
+                timer.invalidate()
+                self.rampTimer = nil
+                self.syncUI()
+                fputs("XDR ON — \(formattedBoost(Double(self.appliedGain))) (headroom \(formattedBoost(Double(self.currentEDR)))) after \(String(format: "%.2f", Date().timeIntervalSince(start)))s\n", stderr)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        rampTimer = timer
     }
 
     private func clampedBoost(_ value: Double) -> Double {
@@ -856,6 +896,9 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
             self.patch.reassert(on: screen)
             if self.rebuild(display) {
                 fputs("Rebuilt table at \(formattedBoost(Double(self.appliedGain)))\n", stderr)
+                // After wake headroom can still be ramping; follow it rather
+                // than leaving the gain capped until the next watchdog tick.
+                self.followHeadroomRamp(display)
             }
             self.syncUI()
         }
@@ -1108,17 +1151,12 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
 
         isActive = true
         bypassEnabled = false
-        // Headroom ramps rather than snapping, so give it time to reach full
-        // value before clamping the gain against it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
-            // isActive is re-checked because a deactivate may have landed while
-            // this continuation was in flight; without it a toggle-off during
-            // the ramp window would be undone by a late rebuild.
-            guard let self, self.isActive, self.shouldBeActive else { return }
-            self.refreshDisplayCapabilities()
-            guard self.rebuild(display) else { self.syncUI(); return }
-            self.syncUI()
-            fputs("XDR ON — \(formattedBoost(Double(self.appliedGain))) (headroom \(formattedBoost(Double(self.currentEDR))))\n", stderr)
+        // Headroom ramps rather than snapping. Capture the baseline now (the
+        // gain clamps to the ~1.0 headroom available this instant) and let the
+        // ramp follower raise the gain as the headroom arrives.
+        refreshDisplayCapabilities()
+        if rebuild(display) {
+            followHeadroomRamp(display)
         }
 
         activationPulse += 1
@@ -1128,6 +1166,8 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     func deactivate() {
         pendingRebuild?.cancel()
         pendingGainApply?.cancel()
+        rampTimer?.invalidate()
+        rampTimer = nil
         markSelfInflicted()
         // Scoped to our display so an external monitor's calibration survives.
         table.restore(builtinDisplay)
