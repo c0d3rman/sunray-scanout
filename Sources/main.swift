@@ -2,6 +2,7 @@ import Cocoa
 import MetalKit
 import Carbon.HIToolbox
 import SwiftUI
+import ServiceManagement
 
 private enum DefaultsKey {
     static let boostLevel = "boostLevel"
@@ -516,6 +517,7 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
         setupPopover()
         registerGlobalHotkey()
         observeSystemEvents()
+        migrateLaunchAgentToLoginItem()
 
         fputs("Sunray Scanout ready — click the menu bar icon or press Ctrl+Option+Cmd+V\n", stderr)
         fputs("Emergency kill: run `sunray-scanout --kill`\n", stderr)
@@ -1034,17 +1036,54 @@ final class XDRApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     var startsAtLogin: Bool {
-        FileManager.default.fileExists(atPath: launchAgentURL.path)
+        if #available(macOS 13.0, *), SMAppService.mainApp.status == .enabled {
+            return true
+        }
+        return FileManager.default.fileExists(atPath: launchAgentURL.path)
             || FileManager.default.fileExists(atPath: legacyLaunchAgentURL.path)
     }
 
     func setStartsAtLogin(_ enabled: Bool) {
-        if enabled {
+        if #available(macOS 13.0, *) {
+            setLoginItemRegistered(enabled)
+        } else if enabled {
             installLaunchAgent()
         } else {
             removeLaunchAgent()
         }
         syncUI()
+    }
+
+    // On macOS 13+ start-at-login is a login item registered with
+    // SMAppService, which LaunchServices launches the same way as opening the
+    // app from Finder. A LaunchAgent that execs the binary directly gets
+    // killed by launchd (OS_REASON_CODESIGNING) whenever Gatekeeper has not
+    // yet approved the current ad-hoc build, so it fails after every rebuild.
+    @available(macOS 13.0, *)
+    private func setLoginItemRegistered(_ enabled: Bool) {
+        removeLaunchAgent()
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+                fputs("Start at login enabled\n", stderr)
+            } else if SMAppService.mainApp.status != .notRegistered {
+                try SMAppService.mainApp.unregister()
+                fputs("Start at login disabled\n", stderr)
+            }
+        } catch {
+            fputs("Could not change start at login: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    // Moves a start-at-login setting saved as a LaunchAgent by an older build
+    // over to a login item.
+    func migrateLaunchAgentToLoginItem() {
+        guard #available(macOS 13.0, *) else { return }
+        let hadAgent = FileManager.default.fileExists(atPath: launchAgentURL.path)
+            || FileManager.default.fileExists(atPath: legacyLaunchAgentURL.path)
+        if hadAgent {
+            setLoginItemRegistered(true)
+        }
     }
 
     private func installLaunchAgent() {
